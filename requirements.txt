@@ -1,1 +1,4 @@
+customtkinter
+markdown
+tkhtmlview
 
