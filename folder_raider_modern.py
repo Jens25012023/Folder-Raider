@@ -56,6 +56,9 @@ UNC_PATTERN = re.compile(r"^\\\
 \[^\\]
 
 +(?:\\.*)?$", re.IGNORECASE)
+
+
++(?:\\.*)?$", re.IGNORECASE)
 DEFAULT_CLIENTS = [
     {"name":"Desktop-PC","ip":"192.168.178.20","status":"Offline","os":"Windows 11 Pro","ping":"-","space":"-","folders":["\\\\Desktop-PC\\ScannerInbox"],"notify":True},
     {"name":"Surface 11 Pro Elite","ip":"192.168.178.21","status":"Offline","os":"Windows 11 ARM","ping":"-","space":"-","folders":["\\\\Surface\\Dokumente\\Export"],"notify":True}
