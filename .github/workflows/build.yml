@@ -17,20 +17,22 @@ jobs:
       - name: Python installieren
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Abhängigkeiten installieren
         run: |
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Tests ausführen
+        run: python -m unittest discover -s tests -t .
+
       - name: EXE bauen
         run: |
-          pyinstaller --noconfirm --onefile --windowed folder_raider_modern.py
+          pyinstaller --noconfirm --onefile --windowed --name FolderRaider --collect-data qfluentwidgets main.py
 
       - name: Artefakt hochladen
         uses: actions/upload-artifact@v4
         with:
           name: FolderRaider-EXE
-          path: dist/folder_raider_modern.exe
-
+          path: dist/FolderRaider.exe
