@@ -1,4 +1,4 @@
-name: Build EXE
+name: Build Setup
 
 on:
   workflow_dispatch:
@@ -33,10 +33,25 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --name FolderRaider --collect-data qfluentwidgets main.py
           pyinstaller --noconfirm --onedir --console --name FolderRaiderService --hidden-import win32timezone folder_raider_service.py
 
-      - name: Artefakt hochladen
+      - name: Setup bauen
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $version = python -c "from folder_raider import __version__; print(__version__)"
+          & $iscc "/DAppVersion=$version" installer\FolderRaider.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Installation und Deinstallation testen
+        shell: pwsh
+        run: .\installer\smoke-test.ps1
+
+      - name: Setup hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: FolderRaider-EXE
-          path: |
-            dist/FolderRaider.exe
-            dist/FolderRaiderService/
+          name: FolderRaider-Setup
+          path: dist/Setup.exe
+          if-no-files-found: error

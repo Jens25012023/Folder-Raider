@@ -24,7 +24,36 @@ Moderne Oberfläche im Windows-11-Stil (Fluent Design, Hell/Dunkel), gebaut mit 
   Es erscheint sofort im Fenstertitel und als Taskleisten-Symbol und bleibt nach einem Neustart erhalten.
   Mit „Entfernen“ wird wieder das Standard-Ordnersymbol verwendet; ein eigenes Logo ist nicht erforderlich.
 
-## Starten
+## Installation mit Setup.exe
+
+Die Anwendung wird als **eine Setup.exe** ausgeliefert. Sie enthält alle Laufzeitdateien;
+Python, Qt und Inno Setup müssen auf dem Ziel-PC nicht installiert sein.
+
+1. `Setup.exe` starten und die Administratorabfrage bestätigen (Windows 10/11, x64).
+2. Setup installiert die Desktop-App und sämtliche Dienstdateien unter
+   `C:\Program Files\Folder Raider`, legt Startmenü-Verknüpfungen an und registriert
+   den Windows-Dienst **Folder Raider** mit Starttyp **Manuell**.
+3. Am Ende optional **Folder Raider starten und konfigurieren** auswählen.
+   Die App startet mit dem ursprünglichen Benutzerkonto, nicht als Administrator.
+4. Zielordner, Clients und Filter manuell konfigurieren. Autostart und Dienstbetrieb bleiben
+   zunächst ausgeschaltet; der Dienst wird durch Setup **nicht gestartet**.
+
+Für den normalen Tray-Betrieb genügt die Einrichtung in der App. Für Betrieb ohne Anmeldung
+danach zusätzlich die Dienstkonfiguration exportieren, das Dienstkonto und seine
+Netzwerkrechte einrichten und erst anschließend den Dienst starten (siehe unten).
+Es werden keine Zugangsdaten abgefragt oder gespeichert.
+
+**Updates:** Die neue Setup.exe im gleichen Installationsordner ausführen. Vorher die App
+über das Tray-Menü **Beenden** schließen und einen laufenden Dienst in `services.msc` stoppen.
+Setup bricht andernfalls vor dem Ersetzen der Dateien ab. Einstellungen, Logs, Dienstkonto
+und vorhandener Dienst-Starttyp bleiben erhalten. Einen zuvor laufenden Dienst danach manuell starten.
+
+**Deinstallation:** Über „Installierte Apps“ oder das Startmenü. Vorher den Autostart in der App
+deaktivieren, die App beenden und den Dienst stoppen. Setup entfernt die Programmdateien und
+die Dienstregistrierung, aber keine persönlichen oder gemeinsamen Einstellungen und Logs.
+Die EXE ist derzeit nicht digital signiert; Windows SmartScreen kann deshalb eine Warnung anzeigen.
+
+## Aus Quellcode starten (Entwicklung)
 
 ```powershell
 python -m venv .venv
@@ -76,8 +105,9 @@ Interne temporäre Dateien werden unabhängig vom Filter nie übernommen.
 
 ## Optionaler Windows-Dienst
 
-Der Dienst ist ein **separates Programm ohne Oberfläche**. Seine Installation ist optional
-und erfordert Administratorrechte; die Desktop-App installiert ihn nicht selbst.
+Der Dienst ist ein **separates Programm ohne Oberfläche**. Setup installiert und registriert
+ihn bereits, aktiviert ihn aber nicht. Seine Verwendung ist optional; die Desktop-App installiert
+oder startet ihn nicht selbst.
 
 ### Konfiguration vorbereiten
 
@@ -99,7 +129,11 @@ Bei einer Änderung beginnt ein neuer Lauf; bei laufenden Übertragungen erst na
 Mit `auto_run: false` pausiert er. Fehlende oder beschädigte Konfigurationen werden protokolliert
 und nicht mit Standardwerten oder einer älteren Konfiguration ausgeführt.
 
-### Installieren und betreiben
+### Dienstkonto konfigurieren und starten
+
+Bei Verwendung von **Setup.exe** entfällt die manuelle Installation. Das Programm liegt unter
+`C:\Program Files\Folder Raider\Service`. Die folgenden Installationsbefehle sind nur bei
+einem selbst gebauten Dienstordner ohne Setup nötig:
 
 Den **gesamten** gebauten Ordner `FolderRaiderService` einschließlich `_internal` an einen
 dauerhaften, durch Administratoren geschützten Ort kopieren, z. B. unter `C:\Program Files`.
@@ -137,22 +171,34 @@ abgeschlossen. Bei langsamen Netzwerkzugriffen kann das länger als 60 Sekunden 
   Im Dienstbetrieb stehen dafür die Protokolle zur Verfügung.
 - Deinstallation entfernt weder Konfiguration noch Protokolle.
 
-## EXE bauen
+## Setup.exe bauen (Entwicklung)
 
 ```powershell
 .\.venv\Scripts\pip install pyinstaller
 .\.venv\Scripts\pyinstaller --noconfirm --onefile --windowed --name FolderRaider --collect-data qfluentwidgets main.py
 ```
 
-Optional zusätzlich den Dienst bauen:
+Für das vollständige Setup zusätzlich den Dienst bauen:
 
 ```powershell
 .\.venv\Scripts\pip install -r requirements-service.txt
 .\.venv\Scripts\pyinstaller --noconfirm --onedir --console --name FolderRaiderService --hidden-import win32timezone folder_raider_service.py
 ```
 
-Die GitHub Action `.github/workflows/build.yml` führt die Tests aus und baut Desktop-EXE und
-Dienstordner bei jedem Push auf `main` (Artefakt `FolderRaider-EXE`).
+Anschließend mit installiertem **Inno Setup 6.4 oder neuer**:
+
+```powershell
+$version = .\.venv\Scripts\python -c "from folder_raider import __version__; print(__version__)"
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\FolderRaider.iss
+```
+
+Das Ergebnis ist `dist\Setup.exe`, inklusive Desktop-App und Dienstdateien.
+
+Die GitHub Action `.github/workflows/build.yml` führt die Unit-Tests aus, baut beide Programme
+und das Setup, prüft auf einem frischen Windows-Runner Installation, Dienststart/-stop,
+erneute Installation und Deinstallation und veröffentlicht **nur die Setup.exe**
+als Artefakt **FolderRaider-Setup**. Zum Herunterladen unter GitHub Actions den erfolgreichen
+Lauf öffnen und das Artefakt entpacken.
 
 ## Projektstruktur
 
@@ -168,4 +214,7 @@ tests/test_core.py       Unit-Tests
 tests/test_app.py        Oberflächen- und Tray-Tests
 tests/test_background.py Autostart- und Sperrentests
 tests/test_service.py    Tests des Dienstbetriebs
+installer/FolderRaider.iss Inno-Setup-Installer
+installer/service.ps1    Dienstregistrierung und Installationsprüfungen
+installer/smoke-test.ps1 Installationstest (nur für frische CI-Runner)
 ```
