@@ -10,6 +10,16 @@ from folder_raider.core import Client, Config, Settings
 
 
 class ValidationTests(unittest.TestCase):
+    def test_file_patterns_are_case_insensitive_and_empty_means_all(self):
+        self.assertTrue(core.matches_file_patterns("Scan.PDF", ["*.pdf", "*.jpg"]))
+        self.assertTrue(core.matches_file_patterns("Scan.JPG", ["*.pdf", "*.jpg"]))
+        self.assertFalse(core.matches_file_patterns("Scan.txt", ["*.pdf", "*.jpg"]))
+        self.assertTrue(core.matches_file_patterns("Scan.txt", []))
+        with self.assertRaises(ValueError):
+            core.validate_file_patterns([r"C:\*.pdf"])
+        with self.assertRaises(ValueError):
+            core.validate_file_patterns("*.pdf")
+
     def test_unc_paths(self):
         self.assertTrue(core.validate_unc(r"\\Desktop-PC\ScannerInbox"))
         self.assertTrue(core.validate_unc(r"\\server\share\sub\dir"))
@@ -150,8 +160,36 @@ class MoveTests(unittest.TestCase):
         config.clients[0].enabled = False
         self.assertEqual(core.run_transfer(config).moved, 0)
 
+    def test_filters_apply_to_pending_count_and_recursive_transfers(self):
+        self._file(self.src / "Scan.PDF")
+        self._file(self.src / "sub" / "Foto.JPG")
+        self._file(self.src / "bleibt.txt")
+        self._file(self.src / ("intern.pdf" + core.PART_SUFFIX))
+        config = self._config(include_subdirs=True)
+        config.clients[0].file_patterns = ["*.pdf", "*.jpg"]
+        self.assertEqual(core.check_client(config.clients[0], config.settings).pending, 2)
+        summary = core.run_transfer(config)
+        self.assertEqual((summary.moved, summary.errors), (2, 0))
+        self.assertTrue((self.src / "bleibt.txt").exists())
+        self.assertTrue((self.dst / "Scan.PDF").exists())
+        self.assertTrue((self.dst / "sub" / "Foto.JPG").exists())
+        self.assertEqual(core.check_client(config.clients[0], config.settings).pending, 0)
+
 
 class ConfigTests(unittest.TestCase):
+    def test_background_and_filter_settings_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(settings=Settings(close_to_tray=False, notifications=False),
+                            clients=[Client("PC", file_patterns=["*.pdf", "*.jpg"])])
+            core.save_config(config, Path(tmp))
+            loaded = core.load_config(Path(tmp))
+            self.assertFalse(loaded.settings.close_to_tray)
+            self.assertFalse(loaded.settings.notifications)
+            self.assertEqual(loaded.clients[0].file_patterns, ["*.pdf", "*.jpg"])
+        old = core.config_from_dict({"clients": [{"name": "Alt"}]})
+        self.assertEqual(old.clients[0].file_patterns, [])
+        self.assertTrue(old.settings.close_to_tray)
+
     def test_roundtrip_and_migration(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

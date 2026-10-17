@@ -8,12 +8,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from pathlib import Path
 from typing import Dict, Optional
 
-from PySide6.QtCore import QIODevice, QObject, QSaveFile, Qt, QTimer, Signal
+from PySide6.QtCore import QIODevice, QLockFile, QObject, QSaveFile, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QHeaderView,
-                               QLabel, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QLabel, QMenu, QMessageBox, QSystemTrayIcon, QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, CaptionLabel, CardWidget, ComboBox, FlowLayout, FluentIcon, FluentWindow,
                             IconWidget, InfoBar, InfoBarPosition, LineEdit, MessageBox, MessageBoxBase,
                             NavigationItemPosition, PlainTextEdit, PrimaryPushButton, PushButton, PushSettingCard,
@@ -21,7 +22,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, CardWidget, ComboBox, FlowL
                             SubtitleLabel, SwitchButton, TableWidget, Theme, TitleLabel, ToolTipFilter,
                             TransparentToolButton, setTheme)
 
-from . import __version__, core
+from . import __version__, background, core
 from .core import Client, ClientStatus, Config, TransferEvent, TransferSummary
 
 THEMES = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
@@ -179,6 +180,8 @@ class ClientCard(CardWidget):
             lines.append(f"+ {len(folders) - 2} weitere")
         self.folders_label.setText("\n".join(lines))
         self.folders_label.setToolTip("\n".join(client.folders))
+        filters = "; ".join(client.file_patterns) or "Alle Dateien"
+        self.pending_label.setToolTip(f"Dateifilter: {filters}")
         self.switch.blockSignals(True)
         self.switch.setChecked(client.enabled)
         self.switch.blockSignals(False)
@@ -320,6 +323,7 @@ class SettingsPage(QWidget):
     changed = Signal()
     theme_changed = Signal(str)
     logo_changed = Signal(str)
+    export_service_requested = Signal()
 
     def __init__(self, settings: core.Settings, log_dir: str, parent=None):
         super().__init__(parent)
@@ -361,6 +365,37 @@ class SettingsPage(QWidget):
         for card in (target_card, auto_card, interval_card, age_card, per_client_card, subdirs_card):
             transfer.addSettingCard(card)
         layout.addWidget(transfer)
+
+        background_group = SettingCardGroup("Hintergrundbetrieb", view)
+        tray_card = self._switch_card(background_group, FluentIcon.HIDE, "Beim Schließen im Tray weiterlaufen",
+                                      "Beenden ist weiterhin über das Tray-Menü möglich", "close_to_tray")
+        notifications_card = self._switch_card(background_group, FluentIcon.INFO, "Windows-Benachrichtigungen",
+                                               "Eine Meldung pro Lauf bei verschobenen Dateien oder Fehlern",
+                                               "notifications")
+        startup_card = SettingCard(FluentIcon.POWER_BUTTON, "Mit Windows starten",
+                                    "Startet nach deiner Anmeldung im Tray (nur für dieses Benutzerkonto)",
+                                    background_group)
+        self.autostart_switch = SwitchButton(startup_card)
+        self.autostart_switch.setOnText("Ein")
+        self.autostart_switch.setOffText("Aus")
+        try:
+            self.autostart_switch.setChecked(background.autostart_enabled())
+        except OSError as exc:
+            core.logger.exception("Autostart konnte nicht gelesen werden")
+            self.autostart_switch.setEnabled(False)
+            QTimer.singleShot(0, lambda message=str(exc): InfoBar.error(
+                "Autostart nicht verfügbar", message, parent=self.window(), position=InfoBarPosition.TOP_RIGHT))
+        self.autostart_switch.checkedChanged.connect(self._autostart_changed)
+        self._add_widgets(startup_card, self.autostart_switch)
+        for card in (tray_card, notifications_card, startup_card):
+            background_group.addSettingCard(card)
+        service_card = PushSettingCard("Exportieren", FluentIcon.SAVE, "Optionaler Windows-Dienst",
+                                       "Eigene Konfiguration exportieren; Installation durch Administrator "
+                                       "(siehe README). Keine Desktop-Meldungen im Dienstbetrieb.",
+                                       background_group)
+        service_card.clicked.connect(self.export_service_requested.emit)
+        background_group.addSettingCard(service_card)
+        layout.addWidget(background_group)
 
         appearance = SettingCardGroup("Darstellung", view)
         theme_card = SettingCard(FluentIcon.PALETTE, "Farbschema", "Hell, Dunkel oder wie Windows", appearance)
@@ -407,6 +442,7 @@ class SettingsPage(QWidget):
         switch.setOnText("Ein")
         switch.setOffText("Aus")
         switch.setChecked(getattr(self.settings, attr))
+        setattr(self, attr + "_switch", switch)
         switch.checkedChanged.connect(lambda on: self._set(attr, on))
         self._add_widgets(card, switch)
         return card
@@ -445,6 +481,17 @@ class SettingsPage(QWidget):
         self.settings.theme = self._theme_keys[index]
         self.theme_changed.emit(self.settings.theme)
         self.changed.emit()
+
+    def _autostart_changed(self, enabled: bool) -> None:
+        try:
+            background.set_autostart(enabled)
+        except OSError as exc:
+            core.logger.exception("Autostart konnte nicht geändert werden")
+            self.autostart_switch.blockSignals(True)
+            self.autostart_switch.setChecked(not enabled)
+            self.autostart_switch.blockSignals(False)
+            InfoBar.error("Autostart nicht geändert", str(exc), parent=self.window(),
+                          position=InfoBarPosition.TOP_RIGHT)
 
     def _refresh_logo(self) -> None:
         pixmap = QPixmap(self.settings.logo_path) if self.settings.logo_path else QPixmap()
@@ -515,8 +562,11 @@ class ClientDialog(MessageBoxBase):
         self.folders_edit.setPlaceholderText("Ein Pfad pro Zeile, z. B.\n\\\\Desktop-PC\\ScannerInbox")
         self.folders_edit.setPlainText("\n".join(client.folders))
         self.folders_edit.setFixedHeight(100)
+        self.filters_edit = LineEdit(self)
+        self.filters_edit.setPlaceholderText("Leer = alle Dateien; z. B. *.pdf; *.jpg")
+        self.filters_edit.setText("; ".join(client.file_patterns))
         for label, widget in (("Name", self.name_edit), ("Hostname / IP-Adresse", self.host_edit),
-                              ("Quellordner", self.folders_edit)):
+                              ("Quellordner", self.folders_edit), ("Dateifilter", self.filters_edit)):
             self.viewLayout.addWidget(BodyLabel(label, self))
             self.viewLayout.addWidget(widget)
 
@@ -545,7 +595,8 @@ class ClientDialog(MessageBoxBase):
 
     def _draft(self) -> Client:
         return Client(name=self.name_edit.text().strip(), host=self.host_edit.text().strip(),
-                      folders=self._folders(), enabled=self.client.enabled, id=self.client.id)
+                      folders=self._folders(), enabled=self.client.enabled, id=self.client.id,
+                      file_patterns=[p.strip() for p in self.filters_edit.text().split(";") if p.strip()])
 
     def _run_test(self) -> None:
         self.test_button.setEnabled(False)
@@ -573,7 +624,12 @@ class ClientDialog(MessageBoxBase):
         invalid = [f for f in draft.folders if not core.is_valid_folder(f)]
         if invalid:
             return self._error(f"Ungültiger Pfad: {invalid[0]}")
+        try:
+            core.validate_file_patterns(draft.file_patterns)
+        except ValueError as exc:
+            return self._error(str(exc))
         self.client.name, self.client.host, self.client.folders = draft.name, draft.host, draft.folders
+        self.client.file_patterns = draft.file_patterns
         return True
 
 
@@ -601,6 +657,19 @@ class MainWindow(FluentWindow):
         self.moved_today = (date.today(), 0)
         self.next_run = time.monotonic() + 10
         self.next_status = 0.0
+        self.exiting = False
+        self.service_running = False
+        self.service_status_error = ""
+        self.tray = QSystemTrayIcon(self)
+        self.tray.setToolTip(core.APP_NAME)
+        self.tray_menu = QMenu(self)
+        self.tray_menu.addAction("Folder Raider öffnen", self._show_window)
+        self.tray_run = self.tray_menu.addAction("Jetzt ausführen", lambda: self.start_transfer(manual=True))
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Beenden", self.quit_app)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.messageClicked.connect(self._show_window)
 
         self.dashboard = DashboardPage(self)
         self.activity = ActivityPage(self)
@@ -615,9 +684,12 @@ class MainWindow(FluentWindow):
         self.settings_page.changed.connect(self._settings_changed)
         self.settings_page.theme_changed.connect(lambda key: setTheme(THEMES[key]))
         self.settings_page.logo_changed.connect(self._apply_logo)
+        self.settings_page.export_service_requested.connect(self._export_service)
 
         self.setWindowTitle(core.APP_NAME)
         self._apply_logo(self.config.settings.logo_path)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
         self.resize(1180, 780)
         self.setMinimumSize(900, 600)
         screen = QApplication.primaryScreen().availableGeometry()
@@ -632,11 +704,51 @@ class MainWindow(FluentWindow):
         self.timer.start(1000)
         self._tick()
 
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_window()
+
+    def quit_app(self) -> None:
+        self.exiting = True
+        self.close()
+        QApplication.instance().quit()
+
+    def _export_service(self) -> None:
+        if not core.is_valid_folder(self.config.settings.target_dir):
+            InfoBar.warning("Zielordner fehlt", "Bitte vor dem Export einen gültigen Zielordner festlegen.",
+                            parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Dienstkonfiguration exportieren",
+                                                   str(background.service_data_dir()))
+        if not folder:
+            return
+        path = os.path.join(folder, core.CONFIG_FILE_NAME)
+        if os.path.exists(path):
+            box = MessageBox("Dienstkonfiguration ersetzen?", f"Die vorhandene Konfiguration in {path} "
+                             "wird ersetzt.", self)
+            if not box.exec():
+                return
+        try:
+            core.save_config(self.config, Path(folder))
+        except OSError as exc:
+            core.logger.exception("Dienstkonfiguration konnte nicht exportiert werden")
+            InfoBar.error("Export fehlgeschlagen", str(exc), parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        InfoBar.success("Konfiguration exportiert", "Der Dienst liest sie aus %PROGRAMDATA%\\Folder Raider. "
+                        "Gegebenenfalls dorthin kopieren (Administratorrechte).", parent=self,
+                        position=InfoBarPosition.TOP_RIGHT, duration=7000)
+
     # Clients
     def _apply_logo(self, path: str) -> None:
         pixmap = QPixmap(path) if path else QPixmap()
         icon = QIcon(pixmap) if not pixmap.isNull() else FluentIcon.FOLDER.icon()
         self.setWindowIcon(icon)
+        self.tray.setIcon(icon)
         QApplication.instance().setWindowIcon(icon)
         if path and pixmap.isNull():
             core.logger.warning("Gespeichertes Logo nicht lesbar: %s", path)
@@ -736,10 +848,25 @@ class MainWindow(FluentWindow):
     def _tick(self) -> None:
         now = time.monotonic()
         settings = self.config.settings
+        try:
+            self.service_running = background.service_active()
+            self.service_status_error = ""
+        except OSError as exc:
+            if not self.service_status_error:
+                core.logger.exception("Dienststatus konnte nicht geprüft werden")
+                InfoBar.error("Dienststatus unbekannt", str(exc), parent=self,
+                              position=InfoBarPosition.TOP_RIGHT)
+            self.service_status_error = str(exc)
+        self.tray_run.setEnabled(not self.running and not self.service_running and not self.service_status_error)
+        self.dashboard.run_button.setEnabled(self.tray_run.isEnabled())
         if now >= self.next_status:
             self.refresh_status()
         if self.running:
             text = "Übertragung läuft …"
+        elif self.service_status_error:
+            text = "Dienststatus unbekannt – Desktop-Übertragung pausiert."
+        elif self.service_running:
+            text = "Windows-Dienst aktiv – eigene Konfiguration und Protokolle unter %PROGRAMDATA%\\Folder Raider."
         elif not settings.target_dir:
             text = "Kein Zielordner eingestellt – bitte unter Einstellungen festlegen."
         elif not settings.auto_run:
@@ -753,6 +880,15 @@ class MainWindow(FluentWindow):
 
     def start_transfer(self, manual: bool = False) -> None:
         if self.running:
+            return
+        try:
+            if background.service_active():
+                raise background.TransferBusyError("Der Windows-Dienst übernimmt die Übertragung.")
+        except OSError as exc:
+            core.logger.warning("Desktop-Übertragung pausiert: %s", exc)
+            if manual:
+                InfoBar.warning("Übertragung nicht gestartet", str(exc), parent=self,
+                                position=InfoBarPosition.TOP_RIGHT)
             return
         if not self.config.settings.target_dir:
             if manual:
@@ -768,11 +904,13 @@ class MainWindow(FluentWindow):
 
     def _transfer_worker(self, snapshot: Config) -> None:
         try:
-            summary = core.run_transfer(snapshot, lambda e: _safe_emit(self.bridge.transfer_event, e),
-                                        self.cancel_event)
+            summary = background.run_locked_transfer(snapshot, lambda e: _safe_emit(self.bridge.transfer_event, e),
+                                                     self.cancel_event, desktop=True)
         except Exception as exc:  # Unerwartete Fehler dürfen den Timer nicht dauerhaft blockieren.
             core.logger.exception("Übertragung abgebrochen")
-            summary = TransferSummary(errors=1, events=[TransferEvent("System", "error", f"Abbruch: {exc}")])
+            event = TransferEvent("System", "error", f"Abbruch: {exc}")
+            summary = TransferSummary(errors=1, events=[event])
+            _safe_emit(self.bridge.transfer_event, event)
         _safe_emit(self.bridge.transfer_done, summary)
 
     def _on_transfer_event(self, event: TransferEvent) -> None:
@@ -792,6 +930,14 @@ class MainWindow(FluentWindow):
         elif summary.moved or self.manual_run:
             InfoBar.success("Übertragung abgeschlossen", f"{summary.moved} Datei(en) verschoben.",
                             parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+        if self.config.settings.notifications and (summary.moved or summary.errors):
+            if self.tray.isVisible() and QSystemTrayIcon.supportsMessages():
+                icon = QSystemTrayIcon.Critical if summary.errors else QSystemTrayIcon.Information
+                self.tray.showMessage(core.APP_NAME,
+                                      f"{summary.moved} Datei(en) verschoben, {summary.errors} Fehler.",
+                                      icon, 5000)
+            else:
+                core.logger.warning("Windows-Benachrichtigung nicht verfügbar (Tray oder Systemunterstützung fehlt)")
         self.refresh_status()
 
     # Persistenz
@@ -808,16 +954,36 @@ class MainWindow(FluentWindow):
             InfoBar.error("Speichern fehlgeschlagen", str(exc), parent=self, position=InfoBarPosition.TOP_RIGHT)
 
     def closeEvent(self, event) -> None:
+        if (not self.exiting and self.config.settings.close_to_tray
+                and self.tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable()):
+            event.ignore()
+            self.hide()
+            return
+        self._shutdown()
+        super().closeEvent(event)
+
+    def _shutdown(self) -> None:
+        self.tray.hide()
         self.cancel_event.set()
         self.timer.stop()
         self.status_pool.shutdown(wait=False, cancel_futures=True)
         self.transfer_pool.shutdown(wait=False, cancel_futures=True)
-        super().closeEvent(event)
 
 
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(core.APP_NAME)
+    lock = QLockFile(str(core.data_dir() / "desktop.lock"))
+    if not lock.tryLock(0):
+        if lock.error() == QLockFile.LockFailedError:
+            if "--background" not in sys.argv:
+                QMessageBox.information(None, core.APP_NAME,
+                                        "Folder Raider läuft bereits. Bitte über das Tray-Symbol öffnen.")
+            return 0
+        QMessageBox.critical(None, core.APP_NAME, "Die Instanzsperre konnte nicht angelegt werden.")
+        return 1
     window = MainWindow()
-    window.show()
+    app.aboutToQuit.connect(window._shutdown)
+    if "--background" not in sys.argv or not window.tray.isVisible():
+        window.show()
     return app.exec()

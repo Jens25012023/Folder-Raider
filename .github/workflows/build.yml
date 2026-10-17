@@ -22,6 +22,7 @@ jobs:
       - name: Abhängigkeiten installieren
         run: |
           pip install -r requirements.txt
+          pip install -r requirements-service.txt
           pip install pyinstaller
 
       - name: Tests ausführen
@@ -30,9 +31,12 @@ jobs:
       - name: EXE bauen
         run: |
           pyinstaller --noconfirm --onefile --windowed --name FolderRaider --collect-data qfluentwidgets main.py
+          pyinstaller --noconfirm --onedir --console --name FolderRaiderService --hidden-import win32timezone folder_raider_service.py
 
       - name: Artefakt hochladen
         uses: actions/upload-artifact@v4
         with:
           name: FolderRaider-EXE
-          path: dist/FolderRaider.exe
+          path: |
+            dist/FolderRaider.exe
+            dist/FolderRaiderService/

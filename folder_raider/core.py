@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import fnmatch
 import logging
 import os
 import re
@@ -62,6 +63,7 @@ class Client:
     folders: List[str] = field(default_factory=list)
     enabled: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    file_patterns: List[str] = field(default_factory=list)
 
     @property
     def effective_host(self) -> str:
@@ -89,6 +91,8 @@ class Settings:
     include_subdirs: bool = False
     theme: str = "auto"
     logo_path: str = ""
+    close_to_tray: bool = True
+    notifications: bool = True
 
 
 @dataclass
@@ -113,6 +117,7 @@ def config_from_dict(raw: dict) -> Config:
         data = _filter_known(Client, item)
         data.setdefault("name", "Unbenannt")
         data["folders"] = [str(f) for f in data.get("folders", [])]
+        data["file_patterns"] = validate_file_patterns(data.get("file_patterns", []))
         clients.append(Client(**data))
     return Config(settings=settings, clients=clients)
 
@@ -296,8 +301,22 @@ def _is_internal_file(name: str) -> bool:
     return name.endswith(PART_SUFFIX) or name.startswith(TEST_FILE_PREFIX)
 
 
+def validate_file_patterns(patterns: List[str]) -> List[str]:
+    if not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns):
+        raise ValueError("Dateifilter müssen eine Liste von Mustern sein.")
+    result = [p.strip() for p in patterns if p.strip()]
+    if any(any(c in p for c in '\\/:;') for p in result):
+        raise ValueError("Dateifilter dürfen keine Pfade oder Semikolons enthalten.")
+    return result
+
+
+def matches_file_patterns(name: str, patterns: List[str]) -> bool:
+    return not patterns or any(fnmatch.fnmatchcase(name.casefold(), p.casefold()) for p in patterns)
+
+
 def iter_ready_files(folder: str, include_subdirs: bool, min_age_seconds: int,
-                     exclude: Optional[str | Path] = None, now: Optional[float] = None) -> Iterator[Tuple[Path, Path]]:
+                     exclude: Optional[str | Path] = None, now: Optional[float] = None,
+                     file_patterns: Optional[List[str]] = None) -> Iterator[Tuple[Path, Path]]:
     """Liefert (Datei, relativer Unterordner) für Dateien, die seit min_age_seconds nicht geändert wurden."""
     now = time.time() if now is None else now
     root = Path(folder)
@@ -307,7 +326,7 @@ def iter_ready_files(folder: str, include_subdirs: bool, min_age_seconds: int,
         elif exclude:
             dirs[:] = [d for d in dirs if not is_same_or_inside(Path(current) / d, exclude)]
         for name in sorted(files):
-            if _is_internal_file(name):
+            if _is_internal_file(name) or not matches_file_patterns(name, file_patterns or []):
                 continue
             path = Path(current) / name
             try:
@@ -408,7 +427,7 @@ def run_transfer(config: Config, on_event: Optional[Callable[[TransferEvent], No
                 continue
             try:
                 for path, rel in iter_ready_files(folder, settings.include_subdirs, settings.min_file_age_seconds,
-                                                  exclude=dest_root, now=now):
+                                                  exclude=dest_root, now=now, file_patterns=client.file_patterns):
                     if cancel and cancel.is_set():
                         return summary
                     try:
@@ -451,7 +470,8 @@ def check_client(client: Client, settings: Settings, reachability: Optional[Reac
         if status.free == "-":
             status.free = free_space(folder)
         try:
-            status.pending += sum(1 for _ in iter_ready_files(folder, settings.include_subdirs, 0, exclude=exclude))
+            status.pending += sum(1 for _ in iter_ready_files(folder, settings.include_subdirs, 0, exclude=exclude,
+                                                             file_patterns=client.file_patterns))
         except OSError:
             pass
     if status.reachable_folders:
